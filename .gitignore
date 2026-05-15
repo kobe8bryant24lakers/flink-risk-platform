@@ -1,0 +1,14 @@
+.DS_Store
+.idea/
+*.iml
+.vscode/
+
+target/
+dependency-reduced-pom.xml
+
+.classpath
+.project
+.settings/
+
+*.log
+tmp/
