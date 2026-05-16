@@ -39,7 +39,7 @@ make replay
 Inspect the Flink UI:
 
 ```text
-http://localhost:8081
+http://localhost:18081
 ```
 
 Consume risk decisions:

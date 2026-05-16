@@ -24,7 +24,7 @@ make submit
 make replay
 ```
 
-Open the Flink UI at http://localhost:8081.
+Open the Flink UI at http://localhost:18081.
 
 Read decisions:
 
