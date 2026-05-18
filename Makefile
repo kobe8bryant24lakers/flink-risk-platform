@@ -1,4 +1,4 @@
-.PHONY: build test package local-up topics submit replay local-down
+.PHONY: build test package local-up topics submit replay savepoint local-down
 
 build:
 	mvn -q -DskipTests package
@@ -20,6 +20,9 @@ submit:
 
 replay:
 	./scripts/replay-sample-events.sh
+
+savepoint:
+	./scripts/trigger-savepoint.sh
 
 local-down:
 	docker compose -f infra/docker-compose/compose.yaml down

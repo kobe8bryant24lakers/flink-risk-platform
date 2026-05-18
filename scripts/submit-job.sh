@@ -3,6 +3,9 @@ set -euo pipefail
 
 mvn -q -pl apps/risk-engine -am package
 
+docker compose -f infra/docker-compose/compose.yaml exec jobmanager \
+  mkdir -p /opt/flink/usrlib
+
 docker cp apps/risk-engine/target/risk-engine-0.1.0-SNAPSHOT.jar \
   flink-risk-jobmanager:/opt/flink/usrlib/risk-engine.jar
 

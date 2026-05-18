@@ -1,4 +1,30 @@
 services:
+  minio:
+    image: minio/minio:latest
+    container_name: flink-risk-minio
+    command: server /data --console-address ":9001"
+    ports:
+      - "19000:9000"
+      - "19001:9001"
+    environment:
+      MINIO_ROOT_USER: "minioadmin"
+      MINIO_ROOT_PASSWORD: "minioadmin"
+    volumes:
+      - minio-data:/data
+
+  minio-init:
+    image: minio/mc:latest
+    container_name: flink-risk-minio-init
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 minioadmin minioadmin; do
+        sleep 2;
+      done;
+      mc mb --ignore-existing local/flink-risk;
+      "
+
   kafka:
     image: apache/kafka:3.9.0
     container_name: flink-risk-kafka
@@ -23,17 +49,32 @@ services:
     image: apache/flink:2.2.0-scala_2.12-java21
     container_name: flink-risk-jobmanager
     command: jobmanager
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
     ports:
       - "18081:8081"
     environment:
+      ENABLE_BUILT_IN_PLUGINS: "flink-s3-fs-hadoop-2.2.0.jar"
       KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
       PAYMENT_EVENTS_TOPIC: "payment-events"
       RISK_DECISIONS_TOPIC: "risk-decisions"
       RISK_CONSUMER_GROUP: "risk-engine-local"
+      AWS_ACCESS_KEY_ID: "minioadmin"
+      AWS_SECRET_ACCESS_KEY: "minioadmin"
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
         rest.bind-address: 0.0.0.0
         parallelism.default: 2
+        state.backend: hashmap
+        state.checkpoint-storage: filesystem
+        state.checkpoints.dir: s3://flink-risk/checkpoints
+        state.savepoints.dir: s3://flink-risk/savepoints
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+        s3.endpoint: http://minio:9000
+        s3.path.style.access: true
+        s3.access-key: minioadmin
+        s3.secret-key: minioadmin
 
   taskmanager:
     image: apache/flink:2.2.0-scala_2.12-java21
@@ -42,11 +83,26 @@ services:
     depends_on:
       - jobmanager
     environment:
+      ENABLE_BUILT_IN_PLUGINS: "flink-s3-fs-hadoop-2.2.0.jar"
       KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
       PAYMENT_EVENTS_TOPIC: "payment-events"
       RISK_DECISIONS_TOPIC: "risk-decisions"
       RISK_CONSUMER_GROUP: "risk-engine-local"
+      AWS_ACCESS_KEY_ID: "minioadmin"
+      AWS_SECRET_ACCESS_KEY: "minioadmin"
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
         taskmanager.numberOfTaskSlots: 4
         parallelism.default: 2
+        state.backend: hashmap
+        state.checkpoint-storage: filesystem
+        state.checkpoints.dir: s3://flink-risk/checkpoints
+        state.savepoints.dir: s3://flink-risk/savepoints
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+        s3.endpoint: http://minio:9000
+        s3.path.style.access: true
+        s3.access-key: minioadmin
+        s3.secret-key: minioadmin
+
+volumes:
+  minio-data:

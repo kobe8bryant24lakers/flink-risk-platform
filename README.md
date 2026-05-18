@@ -26,6 +26,12 @@ make replay
 
 Open the Flink UI at http://localhost:18081.
 
+Open the MinIO console at http://localhost:19001 with `minioadmin` / `minioadmin`.
+Flink checkpoints and savepoints use the `flink-risk` bucket:
+
+- `s3://flink-risk/checkpoints`
+- `s3://flink-risk/savepoints`
+
 Read decisions:
 
 ```bash
@@ -34,6 +40,12 @@ docker compose -f infra/docker-compose/compose.yaml exec kafka \
   --bootstrap-server kafka:9092 \
   --topic risk-decisions \
   --from-beginning
+```
+
+Trigger a savepoint for a running job:
+
+```bash
+JOB_ID=<job-id> make savepoint
 ```
 
 Stop local services:
