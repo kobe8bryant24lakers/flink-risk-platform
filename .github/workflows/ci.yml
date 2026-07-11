@@ -17,8 +17,8 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
           cache: maven
 
-      - name: Test
-        run: mvn -B test
+      - name: Verify
+        run: mvn -B clean verify

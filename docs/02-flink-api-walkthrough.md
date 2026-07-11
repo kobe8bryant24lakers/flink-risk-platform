@@ -1,31 +1,47 @@
 # Flink API Walkthrough
 
-`PaymentRiskJob` introduces the core Flink APIs used in the first slice.
+`PaymentRiskJob` uses Flink's DataStream APIs for an event-time payment risk
+pipeline.
 
-## Kafka Source
+## Kafka Source and Validation
 
-The job uses `KafkaSource<String>` to read normalized JSON payment events.
+`KafkaSource<PaymentKafkaRecord>` retains topic, partition, offset, timestamp,
+key, and value metadata. `PaymentKafkaRecordDeserializationSchema` catches JSON
+and contract failures instead of failing the job. `PaymentRecordRouter` sends
+those records to a dead-letter side output. Oversized raw values are truncated
+to a configured bound so a poison record cannot grow beyond the DLQ topic's
+message limit merely because it is wrapped in metadata.
 
-## Parsing
-
-`JsonSerde.paymentEventFromJson` maps raw JSON into `PaymentEvent`.
+The source uses committed group offsets, disables Kafka auto-commit, commits on
+successful checkpoints, and reads only committed upstream transactions.
 
 ## Event Time
 
-`PaymentRiskPipeline.decisions` assigns timestamps from `PaymentEvent.eventTime` and uses bounded out-of-orderness watermarks.
+Watermarks are assigned directly at the Kafka source so each partition tracks
+progress independently. Bounded out-of-orderness and idle-partition detection
+come from `risk-engine.properties`. Events at or behind the current watermark
+are routed to a late-event side output.
 
-## Keyed State
+## Keyed State and Timers
 
-`AccountRiskProcessFunction` keys by `accountId` and stores:
+`AccountRiskProcessFunction` keys by `accountId` and stores one accumulator per
+event-time velocity window. A timer removes the exact window at its end, so
+out-of-order records cannot overwrite another active window.
 
-- count of payments in the active window
-- total amount in the active window
-- active window end timestamp
+A TTL-backed map suppresses repeated `eventId` values and emits duplicates to a
+separate topic. The dedup retention must cover the velocity window plus allowed
+out-of-orderness.
 
-## Timers
+## Exactly-Once Sinks
 
-The process function registers an event-time timer at the end of each velocity window. When the timer fires, per-account window state is cleared.
+Decisions, dead letters, late events, and duplicates each use a distinct Kafka
+transactional ID prefix and `DeliveryGuarantee.EXACTLY_ONCE`. Transactions are
+committed when Flink completes a checkpoint. Downstream consumers must use
+`isolation.level=read_committed`.
 
-## Operator UIDs
+## Operator UIDs and Configuration
 
-The first slice assigns stable UIDs to source, parse, watermark, process, serialize, and sink operators. Stable UIDs are required for reliable savepoint restore during future upgrade exercises.
+Every stateful or externally connected transformation has a stable UID, and
+`pipeline.auto-generate-uids` is disabled. Flink runtime settings live in
+`infra/flink/conf/config.yaml`; the Java job does not override checkpointing,
+state backend, restart, or memory settings.

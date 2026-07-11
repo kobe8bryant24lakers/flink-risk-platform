@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-docker compose -f infra/docker-compose/compose.yaml up -d
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+docker compose -f "$repo_root/infra/docker-compose/compose.yaml" \
+  up -d --wait --wait-timeout 180
