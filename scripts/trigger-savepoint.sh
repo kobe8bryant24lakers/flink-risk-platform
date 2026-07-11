@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+compose_file="$repo_root/infra/docker-compose/compose.yaml"
 job_id="${1:-${JOB_ID:-}}"
 savepoint_dir="${SAVEPOINT_DIR:-}"
 
@@ -21,4 +23,5 @@ if [[ -n "$savepoint_dir" ]]; then
   savepoint_cmd+=("$savepoint_dir")
 fi
 
-docker compose -f infra/docker-compose/compose.yaml exec jobmanager "${savepoint_cmd[@]}"
+jobmanager_service="$($repo_root/scripts/select-running-jobmanager.sh)"
+docker compose -f "$compose_file" exec -T "$jobmanager_service" "${savepoint_cmd[@]}"
