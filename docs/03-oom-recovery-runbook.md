@@ -44,8 +44,10 @@ Allocate at least 14 GB to the Docker runtime for the complete local HA stack.
 
 ## Preventive Alerts
 
-Alert before an OOM, using the Flink Prometheus metrics enabled in
-`config.yaml`:
+Alert before an OOM using the Prometheus metrics exposed by the immutable
+`flink-risk:2.2.1-java17` image. Base alert rules are stored in
+`infra/prometheus/rules/flink-alerts.yml`; production alert routing must send
+critical notifications through Alertmanager:
 
 - Warning when JVM heap or direct-memory usage stays above 70% for 10 minutes.
 - Critical when JVM heap or direct-memory usage stays above 85% for 5 minutes.

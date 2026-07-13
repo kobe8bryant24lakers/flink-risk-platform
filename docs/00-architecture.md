@@ -33,6 +33,8 @@ The Docker Compose deployment runs two equivalent JobManagers. A three-member
 ZooKeeper ensemble elects one leader, while JobGraph and recovery metadata are
 stored under `s3://flink-risk/ha`. Both JobManagers use the same configuration
 and memory envelope, so the standby can take over without a capacity change.
+All Flink processes run the project-owned `flink-risk:2.2.1-java17` image,
+which extends the official Flink image with the matching Prometheus reporter.
 
 ```text
                     +-> JobManager leader -------+
@@ -41,6 +43,11 @@ ZooKeeper quorum ---|                              |-> TaskManager
                               |
                               +-> MinIO HA metadata/checkpoints
 ```
+
+Prometheus scrapes both JobManager candidates and every TaskManager directly.
+Grafana is an optional Compose profile with a provisioned Prometheus data source
+and Flink dashboard. Neither monitoring component participates in the Flink HA
+control path.
 
 This validates process-level HA but remains an integration topology because all
 containers share one Docker host, Kafka has one broker, MinIO has one server,

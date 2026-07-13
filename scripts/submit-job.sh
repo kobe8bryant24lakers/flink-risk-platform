@@ -18,14 +18,15 @@ docker compose -f "$compose_file" exec -T "$jobmanager_service" \
 docker cp apps/risk-engine/target/risk-engine-0.1.0-SNAPSHOT.jar \
   "$jobmanager_container:/opt/flink/usrlib/risk-engine.jar"
 
-restore_args=()
 restore_path="${RESTORE_PATH:-${SAVEPOINT_PATH:-}}"
+flink_run=(/opt/flink/bin/flink run -d)
 if [[ -n "$restore_path" ]]; then
-  restore_args=(-s "$restore_path")
+  flink_run+=(-s "$restore_path")
 fi
+flink_run+=(
+  -c com.acme.flinkrisk.engine.PaymentRiskJob
+  /opt/flink/usrlib/risk-engine.jar
+)
 
 docker compose -f "$compose_file" exec -T "$jobmanager_service" \
-  /opt/flink/bin/flink run -d \
-  "${restore_args[@]}" \
-  -c com.acme.flinkrisk.engine.PaymentRiskJob \
-  /opt/flink/usrlib/risk-engine.jar
+  "${flink_run[@]}"

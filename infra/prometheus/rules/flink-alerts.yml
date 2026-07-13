@@ -1,0 +1,20 @@
+groups:
+  - name: flink-target-health
+    rules:
+      - alert: FlinkMetricsTargetDown
+        expr: up{job=~"flink-(jobmanager|taskmanager)"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Flink metrics target {{ $labels.instance }} is down"
+          description: "Prometheus has failed to scrape {{ $labels.instance }} for more than one minute."
+
+      - alert: FlinkMetricsTargetMissing
+        expr: absent(up{job="flink-taskmanager"}) or absent(up{job="flink-jobmanager"})
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A required Flink metrics target is missing"
+          description: "Prometheus service discovery does not contain every required Flink component."

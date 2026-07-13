@@ -22,6 +22,12 @@ The MinIO console is at `http://localhost:19001`; local credentials default to
 `minioadmin` / `minioadmin`. Override them with `MINIO_ROOT_USER` and
 `MINIO_ROOT_PASSWORD`.
 
+Prometheus starts with the base stack at `http://localhost:19090`. Start the
+optional Grafana profile with `make observability-up`, then open
+`http://localhost:13000`. Local Grafana credentials default to `admin` / `admin`;
+set `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD` before starting it outside
+an isolated developer machine.
+
 ## Configuration Ownership
 
 Flink runtime settings are managed only in `infra/flink/conf/config.yaml`. The
@@ -30,6 +36,12 @@ before the official Flink entrypoint runs, preventing concurrent JobManager
 rewrites of the host file. It contains ZooKeeper HA, checkpointing, RocksDB,
 restart, memory, UID, S3, and Prometheus reporter settings. Restart the Flink
 containers after changing it.
+
+`infra/flink/Dockerfile` builds `flink-risk:2.2.1-java17` from the official
+`apache/flink:2.2.1-scala_2.12-java17` image. It adds the exact
+`flink-metrics-prometheus-2.2.1.jar` artifact from Maven Central and verifies a
+pinned SHA-256 during the build. Run `make flink-image` after changing the
+Dockerfile. `make local-up` also rebuilds it when required.
 
 Job settings are managed in `infra/flink/risk-engine.properties`. The job reads
 the file selected by `RISK_CONFIG_FILE`, or that repository path when launched
@@ -107,8 +119,11 @@ docker compose -f infra/docker-compose/compose.yaml exec kafka \
 ```
 
 Diagnostic topics are `payment-events-dlq`, `payment-events-late`, and
-`payment-events-duplicate`. Prometheus metrics are exposed on ports `19249`
-(primary JobManager), `19251` (standby JobManager), and `19250` (TaskManager).
+`payment-events-duplicate`. Flink metrics are exposed on host ports `19249`
+(first JobManager), `19251` (second JobManager), and `19250` (TaskManager), and
+are collected by Prometheus. Reporter settings remain in
+`infra/flink/conf/config.yaml`; scrape and alert settings are in
+`infra/prometheus/`.
 
 ## Production Boundary
 
@@ -119,3 +134,7 @@ A production deployment must spread JobManagers and ZooKeeper members across
 failure domains and provide multiple TaskManagers, replicated Kafka and object
 storage, TLS/SASL, secrets outside configuration files, network policy,
 backups, dashboards, and alerts.
+The local Prometheus and Grafana containers are single instances intended to
+validate configuration. Production must use persistent, backed-up monitoring
+storage, authenticated access, an Alertmanager notification path, and redundant
+monitoring outside the Flink failure domain.

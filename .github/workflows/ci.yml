@@ -20,5 +20,18 @@ jobs:
           java-version: "17"
           cache: maven
 
+      - name: Validate Compose
+        run: docker compose -f infra/docker-compose/compose.yaml config --quiet
+
+      - name: Validate Prometheus configuration
+        run: >-
+          docker run --rm --entrypoint /bin/promtool
+          -v "$PWD/infra/prometheus:/etc/prometheus:ro"
+          prom/prometheus:v3.13.0
+          check config /etc/prometheus/prometheus.yml
+
+      - name: Validate Grafana dashboard JSON
+        run: jq -e . infra/grafana/dashboards/flink-risk-overview.json >/dev/null
+
       - name: Verify
         run: mvn -B clean verify

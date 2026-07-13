@@ -80,6 +80,8 @@ class FlinkConfigurationFileTest {
     assertThat(config.get(TaskManagerOptions.KILL_ON_OUT_OF_MEMORY)).isTrue();
     assertThat(config.get(CoreOptions.FLINK_TM_JVM_OPTIONS))
         .contains("HeapDumpOnOutOfMemoryError", "ExitOnOutOfMemoryError");
+    assertThat(config.getString("env.java.default-opts.all", ""))
+        .contains("--add-opens=java.base/java.util=ALL-UNNAMED");
 
     TaskExecutorProcessSpec memory = TaskExecutorProcessUtils.processSpecFromConfig(config);
     assertThat(memory.getTotalProcessMemorySize()).isEqualTo(MemorySize.ofMebiBytes(4096));
@@ -89,6 +91,38 @@ class FlinkConfigurationFileTest {
     assertThat(memory.getManagedMemorySize()).isEqualTo(MemorySize.ofMebiBytes(1536));
     assertThat(memory.getJvmMetaspaceSize()).isEqualTo(MemorySize.ofMebiBytes(256));
     assertThat(memory.getJvmOverheadSize()).isEqualTo(MemorySize.ofMebiBytes(512));
+  }
+
+  @Test
+  void packagesAndScrapesThePrometheusReporter() throws Exception {
+    Path projectRoot = projectRoot();
+    Configuration config = GlobalConfiguration.loadConfiguration(
+        projectRoot.resolve("infra/flink/conf").toString());
+
+    assertThat(config.getString("metrics.reporters", "")).isEqualTo("prom");
+    assertThat(config.getString("metrics.reporter.prom.factory.class", ""))
+        .isEqualTo("org.apache.flink.metrics.prometheus.PrometheusReporterFactory");
+    assertThat(Integer.parseInt(config.getString("metrics.reporter.prom.port", "-1")))
+        .isEqualTo(9249);
+
+    String dockerfile = Files.readString(projectRoot.resolve("infra/flink/Dockerfile"));
+    assertThat(dockerfile)
+        .contains("FROM ${FLINK_BASE_IMAGE}")
+        .contains("flink-metrics-prometheus-2.2.1.jar")
+        .contains("sha256:8d15ef6c3291b86afaac9ee89c7c15f76af41ee20edae69970f4750b9be6038c");
+
+    String compose = Files.readString(projectRoot.resolve("infra/docker-compose/compose.yaml"));
+    assertThat(compose)
+        .contains("image: flink-risk:2.2.1-java17")
+        .contains("image: prom/prometheus:v3.13.0")
+        .contains("image: grafana/grafana:13.1.0")
+        .contains("flink-metrics-prometheus-2.2.1.jar");
+
+    String prometheus = Files.readString(
+        projectRoot.resolve("infra/prometheus/prometheus.yml"));
+    assertThat(prometheus)
+        .contains("jobmanager:9249", "jobmanager-standby:9249", "taskmanager:9249")
+        .contains("/etc/prometheus/rules/*.yml");
   }
 
   private static Path projectRoot() {

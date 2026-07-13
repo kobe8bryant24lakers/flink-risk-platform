@@ -1,3 +1,11 @@
+x-flink-runtime: &flink-runtime
+  image: flink-risk:2.2.1-java17
+  build:
+    context: ../..
+    dockerfile: infra/flink/Dockerfile
+    args:
+      FLINK_BASE_IMAGE: apache/flink:2.2.1-scala_2.12-java17
+
 services:
   minio:
     image: minio/minio:RELEASE.2025-09-07T16-13-09Z
@@ -33,12 +41,25 @@ services:
       mc mb --ignore-existing local/flink-risk;
       "
 
+  kafka-init:
+    image: apache/kafka:3.9.2
+    container_name: flink-risk-kafka-init
+    user: "0:0"
+    mem_limit: 128m
+    mem_reservation: 64m
+    entrypoint: ["/bin/sh", "-c", "chown -R 1000:1000 /tmp/kraft-combined-logs"]
+    volumes:
+      - kafka-data:/tmp/kraft-combined-logs
+
   kafka:
     image: apache/kafka:3.9.2
     container_name: flink-risk-kafka
     restart: unless-stopped
     mem_limit: 1536m
     mem_reservation: 1024m
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
     ports:
       - "29092:29092"
     environment:
@@ -150,7 +171,7 @@ services:
       start_period: 15s
 
   jobmanager:
-    image: apache/flink:2.2.1-scala_2.12-java17
+    <<: *flink-runtime
     container_name: flink-risk-jobmanager
     hostname: jobmanager
     entrypoint: ["/opt/flink/bin/flink-risk-entrypoint.sh"]
@@ -183,14 +204,14 @@ services:
       - ../flink/risk-engine.properties:/opt/flink/conf/risk-engine.properties:ro
       - flink-jobmanager-logs:/opt/flink/log
     healthcheck:
-      test: ["CMD-SHELL", "curl --silent --output /dev/null --max-time 2 http://localhost:8081/overview"]
+      test: ["CMD-SHELL", "curl --fail --silent --output /dev/null --max-time 2 http://localhost:8081/overview && curl --fail --silent --output /dev/null --max-time 2 http://localhost:9249/metrics"]
       interval: 5s
       timeout: 5s
       retries: 30
       start_period: 15s
 
   jobmanager-standby:
-    image: apache/flink:2.2.1-scala_2.12-java17
+    <<: *flink-runtime
     container_name: flink-risk-jobmanager-standby
     hostname: jobmanager-standby
     entrypoint: ["/opt/flink/bin/flink-risk-entrypoint.sh"]
@@ -223,14 +244,14 @@ services:
       - ../flink/risk-engine.properties:/opt/flink/conf/risk-engine.properties:ro
       - flink-jobmanager-standby-logs:/opt/flink/log
     healthcheck:
-      test: ["CMD-SHELL", "curl --silent --output /dev/null --max-time 2 http://localhost:8081/overview"]
+      test: ["CMD-SHELL", "curl --fail --silent --output /dev/null --max-time 2 http://localhost:8081/overview && curl --fail --silent --output /dev/null --max-time 2 http://localhost:9249/metrics"]
       interval: 5s
       timeout: 5s
       retries: 30
       start_period: 15s
 
   taskmanager:
-    image: apache/flink:2.2.1-scala_2.12-java17
+    <<: *flink-runtime
     container_name: flink-risk-taskmanager
     entrypoint: ["/opt/flink/bin/flink-risk-entrypoint.sh"]
     command: taskmanager
@@ -252,6 +273,83 @@ services:
       - ../flink/conf/config.yaml:/opt/flink/config.yaml.source:ro
       - ../flink/docker-entrypoint.sh:/opt/flink/bin/flink-risk-entrypoint.sh:ro
       - flink-taskmanager-logs:/opt/flink/log
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent --output /dev/null --max-time 2 http://localhost:9249/metrics"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  prometheus:
+    image: prom/prometheus:v3.13.0
+    container_name: flink-risk-prometheus
+    restart: unless-stopped
+    mem_limit: 1024m
+    mem_reservation: 512m
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      jobmanager:
+        condition: service_healthy
+      jobmanager-standby:
+        condition: service_healthy
+      taskmanager:
+        condition: service_healthy
+    ports:
+      - "19090:9090"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=5GB
+    volumes:
+      - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD-SHELL", "wget --quiet --spider http://localhost:9090/-/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+
+  grafana:
+    image: grafana/grafana:13.1.0
+    container_name: flink-risk-grafana
+    profiles:
+      - observability
+    restart: unless-stopped
+    mem_limit: 768m
+    mem_reservation: 512m
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    ports:
+      - "13000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-admin}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ../grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD-SHELL", "wget --quiet --spider http://localhost:3000/api/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
 
 volumes:
   minio-data:
@@ -265,3 +363,5 @@ volumes:
   flink-jobmanager-logs:
   flink-jobmanager-standby-logs:
   flink-taskmanager-logs:
+  prometheus-data:
+  grafana-data:
