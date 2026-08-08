@@ -45,20 +45,23 @@ Allocate at least 14 GB to the Docker runtime for the complete local HA stack.
 ## Preventive Alerts
 
 Alert before an OOM using the Prometheus metrics exposed by the immutable
-`flink-risk:2.2.1-java17` image. Base alert rules are stored in
-`infra/prometheus/rules/flink-alerts.yml`; production alert routing must send
-critical notifications through Alertmanager:
+`flink-risk:2.2.1-java17` image. Checked-in rules in
+`infra/prometheus/rules/flink-alerts.yml` cover:
 
-- Warning when JVM heap or direct-memory usage stays above 70% for 10 minutes.
-- Critical when JVM heap or direct-memory usage stays above 85% for 5 minutes.
-- Warning when RocksDB block cache, memtables, and table-reader memory approach
-  85% of the 1,536 MiB managed-memory budget.
-- Critical when RocksDB reports `is-write-stopped=1`, a pending memtable flush,
-  or continuously growing pending-compaction bytes.
-- Critical when no checkpoint completes for 90 seconds, checkpoint duration
-  exceeds 60 seconds, or two consecutive checkpoints fail.
-- Warning when checkpoint state exceeds 3 GB or MinIO capacity exceeds 70%.
-- Critical on any TaskManager/JobManager restart or JVM OOM log signature.
+- JVM heap above 70% for 10 minutes (warning) or 85% for 5 minutes (critical).
+- RocksDB write-stop or pending-flush signals.
+- No completed checkpoint for 90 seconds, duration above 60 seconds, at least
+  two checkpoint failures in five minutes, or checkpoint state above 3 GiB.
+- Missing/down scrape targets, unexpected JM/TM target counts, no registered
+  TaskManager, no RUNNING job, job restarts, and JVM CPU-time resets that reveal
+  a fast TaskManager/JobManager process restart.
+
+Flink's reporter does not expose a reliable direct-memory maximum, Docker
+restart/OOM reason, MinIO capacity, or JVM log signatures. Production must add
+cgroup/container and object-store metrics plus log-based OOM alerts, route
+critical notifications through Alertmanager, and keep monitoring outside the
+Flink failure domain. Pending-compaction growth should also be trended in the
+production metrics backend; the local rules cover immediate RocksDB stalls.
 
 Recalculate capacity when average traffic exceeds 100 QPS, the 24-hour TTL is
 increased, checkpoint state exceeds 3 GB, or heap/managed memory exceeds 70%
@@ -79,12 +82,54 @@ For a TaskManager OOM, `taskmanager.jvm-exit-on-oom` and
 running JobManager restores all keyed state, timers, dedup IDs, source offsets,
 and pending sink transactions from the latest completed checkpoint.
 
+Task failures use exponential-delay restart instead of a short fixed retry
+window. The delay starts at 5 seconds, doubles up to 2 minutes, and applies 0.1
+jitter to avoid synchronized restart storms. A job that remains stable for 10
+minutes resets the backoff. Restart attempts use Flink's unlimited default, so
+a transient worker or dependency outage cannot exhaust a finite retry budget
+and move the job to global `FAILED`; the 2-minute ceiling still bounds retry
+frequency. An unrecoverable failure will therefore keep retrying and must be
+detected by restart/checkpoint alerts, investigated, and intentionally canceled
+or restored by an operator.
+
 The Compose stack runs two JobManagers with ZooKeeper leader election. An OOM
 terminates the active process; the standby obtains leadership and recovers the
 submitted JobGraph plus checkpoint pointer from `s3://flink-risk/ha`, then
 restores keyed state and Kafka offsets from the latest completed checkpoint.
 Docker restarts the failed JobManager, which rejoins as a standby. Manual job
 resubmission is not part of the normal JobManager OOM path.
+
+There is an important terminal-state boundary: once a job reaches a global
+terminal state such as `FAILED`, `FINISHED`, or `CANCELED`, Flink can remove its
+JobGraph/execution plan from HA storage. A retained checkpoint contains operator
+state and source offsets, not the executable JobGraph, so it cannot by itself
+make the session cluster recreate the job after that removal. Logs containing
+`Removed job graph` or `Removed execution plan` are therefore a signal to use
+an explicit stateful resubmission, not to wait indefinitely for HA failover.
+
+Before maintenance and while the job is available, persist the latest completed
+external checkpoint:
+
+```bash
+JOB_ID=<job-id> make recovery-point
+```
+
+The command prints the checkpoint path and atomically records the job ID,
+checkpoint ID, and external path in
+`tmp/flink-recovery/payment-risk-job.json`. `RECOVERY_POINT_FILE` may point to a
+separately backed-up operator location. This file is only a pointer to one of
+the five rolling checkpoints; use a savepoint when a long-lived planned
+recovery anchor is required. If HA later loses the JobGraph, `make recover`
+first finds the latest completed checkpoint observed during the last seven days
+of Prometheus history, constructs its path from `execution.checkpointing.dir`,
+and verifies that checkpoint's `_metadata` in MinIO before use. An unavailable
+candidate falls back to the validated local record. Use an explicit
+`RESTORE_PATH=... make recover` only when intentionally overriding both sources.
+Submission paths block a duplicate non-terminal `payment-risk-job`, serialize
+local submissions with an atomic host lock, and reject an external
+`FLINK_REST_URL` that could make the check and submission target different
+clusters. A submission with no state requires the explicit
+`ALLOW_FRESH_START=true` acknowledgement.
 
 The deployed `config.yaml` contains the standalone HA contract:
 
@@ -100,11 +145,17 @@ JobManagers in separate failure domains. The three local ZooKeeper containers
 do not protect against Docker-host loss. Use a replicated object store; a
 single local MinIO server is only a durable integration target. Kubernetes
 deployments should use `KUBERNETES` HA instead of these ZooKeeper settings.
+The recovery script's automatic `_metadata` check intentionally targets this
+Compose MinIO service; a production object store needs an equivalent authenticated
+HEAD/stat check, or operators must supply an independently verified explicit
+`RESTORE_PATH`.
 
 ## Incident Procedure
 
 1. Do not run `docker compose down -v`, delete the `flink-risk` bucket, change
-   operator UIDs, or start the job without a restore path.
+   operator UIDs, or start the job without a restore path. If the job is still
+   reachable, run `JOB_ID=<job-id> make recovery-point` before disruptive
+   maintenance.
 2. Check the Flink UI and logs to distinguish Java heap, direct/native, RocksDB,
    Metaspace, and container exit-code 137 failures.
 3. For TaskManager OOM, wait for automatic restart and confirm that the job is
@@ -112,7 +163,16 @@ deployments should use `KUBERNETES` HA instead of these ZooKeeper settings.
 4. For JobManager OOM, run `make ha-status` and verify that the other
    JobManager became leader and the job returned to `RUNNING`. Do not submit a
    second copy of the job. Use manual recovery only if HA metadata itself is
-   unavailable and the original cluster cannot recover:
+   unavailable, the job reached a global terminal state, or logs show its
+   JobGraph/execution plan was removed. First let the recovery command discover
+   the latest checkpoint from Prometheus history or its fallback record:
+
+   ```bash
+   make recover
+   ```
+
+   Override automatic discovery only when the intended checkpoint/savepoint has
+   been independently verified:
 
    ```bash
    RESTORE_PATH=s3://flink-risk/checkpoints/<job-id>/chk-<n> make recover
@@ -135,3 +195,17 @@ state-schema upgrade:
 ```bash
 CONFIRM_HA_DRILL=true JOB_ID=<job-id> make ha-drill
 ```
+
+Also exercise TaskManager process restart and state restoration without
+injecting a real OOM:
+
+```bash
+CONFIRM_TM_DRILL=true JOB_ID=<job-id> make tm-drill
+```
+
+The TaskManager drill is destructive to the local worker process. It requires
+explicit confirmation, a RUNNING job, a registered TaskManager, and a completed
+external checkpoint; success requires the same job to restore and then complete
+a new checkpoint. The drill sends SIGTERM from inside the container, so JVM
+shutdown hooks may run; it validates restart/recovery wiring but does not replace
+an isolated OOM/exit-137 chaos test.

@@ -38,6 +38,47 @@ Prometheus starts with `make local-up`; Grafana starts with
 Run `make infra-verify` after monitoring changes. It validates Compose,
 Prometheus configuration and rules, and dashboard JSON.
 
+## Reliability Alerts
+
+The checked-in rules cover both scrape reachability and Flink's runtime state:
+
+- `FlinkMetricsTargetDown` and `FlinkMetricsTargetMissing` detect unavailable or
+  undiscovered JobManager/TaskManager metric endpoints.
+- `FlinkNoRegisteredTaskManagers` detects loss of all registered workers, while
+  `FlinkNoRunningJobs` detects a dedicated cluster that has no running job.
+- `FlinkCheckpointStale` alerts when no checkpoint has completed for more than
+  90 seconds, `FlinkCheckpointMetricMissing` detects a running job with no
+  completed-checkpoint timestamp, `FlinkCheckpointDurationHigh` flags durations
+  above 60 seconds, and `FlinkCheckpointFailures` detects at least two failures
+  in five minutes.
+- `FlinkJobRestartDetected` detects recovery attempts so an unrecoverable
+  failure cannot retry indefinitely without operator attention.
+- `FlinkJvmHeapUsageHigh` and `FlinkJvmHeapUsageCritical` detect sustained heap
+  pressure before OOM; `FlinkRocksDbWriteStalled` detects immediate
+  state-backend stalls and `FlinkCheckpointStateLarge` detects state growth
+  beyond 3 GiB.
+- `FlinkJvmRestartDetected` detects fast JobManager/TaskManager process restarts
+  from a reset in the monotonic JVM CPU-time metric, even when the endpoint
+  returns before the one-minute target-down threshold.
+- `FlinkJobManagerTargetCardinalityUnexpected` and
+  `FlinkTaskManagerTargetCardinalityUnexpected` detect drift from this local
+  topology's expected two JobManager and one TaskManager scrape targets.
+
+Only the elected JobManager exposes the active cluster/job gauges. Runtime
+queries aggregate away the JobManager `host` label while retaining
+`cluster_name`, so leader changes do not split alert identity and one healthy
+cluster cannot hide another; endpoint-health rules continue to watch both
+JobManager targets independently. The cardinality rules are intentionally
+Compose-specific and must be changed before scaling TaskManagers or changing
+the number of JobManagers. The no-running-job alert likewise assumes this is a
+dedicated always-on streaming cluster.
+
+`make recover` also uses checkpoint-ID metric history as its first recovery
+index when HA no longer has the JobGraph. The default query looks back seven
+days, within this local Prometheus deployment's 15-day retention. Keep
+Prometheus outside the Flink failure domain in production; the local recovery
+record remains the fallback when metric history is unavailable.
+
 ## Production Boundary
 
 This Compose topology validates metric generation and collection, but its

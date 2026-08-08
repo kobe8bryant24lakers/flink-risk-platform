@@ -22,9 +22,14 @@ make test
 make package
 make local-up
 make topics
-make submit
+ALLOW_FRESH_START=true make submit
 make replay
 ```
+
+`ALLOW_FRESH_START=true` is required only when intentionally creating the job
+without restored state. Submission otherwise fails closed: it requires a
+checkpoint/savepoint path and refuses to create another non-terminal
+`payment-risk-job`.
 
 Find the elected JobManager and its UI URL:
 
@@ -71,13 +76,34 @@ Restore a new job from a savepoint:
 RESTORE_PATH=s3://flink-risk/savepoints/<savepoint> make submit
 ```
 
-Normal JobManager failure is recovered automatically by the standby. Record a
-checkpoint or perform an explicit emergency restore with:
+Normal JobManager process failure is recovered automatically by the standby
+while the HA JobGraph still exists. Before maintenance, record the latest
+completed checkpoint:
 
 ```bash
 JOB_ID=<job-id> make recovery-point
-RESTORE_PATH=s3://flink-risk/checkpoints/<job-id>/chk-<n> make recover
 ```
+
+Besides printing the S3 path, this command atomically records it in
+`tmp/flink-recovery/payment-risk-job.json` by default. The record is a fallback
+pointer to a rolling checkpoint, not a copy; create a savepoint for a durable
+planned-maintenance anchor. If a globally terminal job has been removed from HA
+metadata, a checkpoint alone cannot recreate its JobGraph; resubmit statefully:
+
+```bash
+make recover
+```
+
+`make recover` first finds the most recently observed completed checkpoint in
+the last seven days of Prometheus history, verifies its `_metadata` in MinIO,
+then validates and falls back to the local record. Use
+`RESTORE_PATH=s3://flink-risk/checkpoints/<job-id>/chk-<n> make recover` to
+override both. `PROMETHEUS_URL`, `RECOVERY_LOOKBACK_SECONDS`, and
+`RECOVERY_METRICS_CLUSTER_NAME` select the history source;
+`RECOVERY_POINT_FILE` is configurable for the fallback. Recovery and submission
+both refuse to proceed when a non-terminal job with the same name already
+exists, and a host-level atomic lock serializes scripted submissions to prevent
+concurrent duplicate processing.
 
 Run the controlled JobManager failover drill only against a running job with a
 completed checkpoint:
@@ -85,6 +111,16 @@ completed checkpoint:
 ```bash
 CONFIRM_HA_DRILL=true JOB_ID=<job-id> make ha-drill
 ```
+
+Run the controlled TaskManager process-exit drill with the same prerequisites:
+
+```bash
+CONFIRM_TM_DRILL=true JOB_ID=<job-id> make tm-drill
+```
+
+It verifies Docker process restart, restoration of the same job from at least
+the pre-drill checkpoint, and completion of a new checkpoint. It sends SIGTERM
+inside the container and does not claim to reproduce OOM/exit-137 timing.
 
 Stop local services:
 

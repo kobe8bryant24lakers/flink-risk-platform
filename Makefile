@@ -1,4 +1,4 @@
-.PHONY: build test verify package infra-verify flink-image local-up observability-up topics submit replay savepoint recovery-point recover stop ha-status ha-drill local-down
+.PHONY: build test verify package infra-verify flink-image local-up observability-up topics submit replay savepoint recovery-point recover stop ha-status ha-drill tm-drill local-down
 
 build:
 	mvn -q -DskipTests package
@@ -55,6 +55,9 @@ ha-status:
 
 ha-drill:
 	./scripts/test-jobmanager-failover.sh
+
+tm-drill:
+	./scripts/test-taskmanager-failover.sh
 
 local-down:
 	docker compose --profile observability -f infra/docker-compose/compose.yaml down
