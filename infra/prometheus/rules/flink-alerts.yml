@@ -18,3 +18,132 @@ groups:
         annotations:
           summary: "A required Flink metrics target is missing"
           description: "Prometheus service discovery does not contain every required Flink component."
+
+      - alert: FlinkJobManagerTargetCardinalityUnexpected
+        expr: count(up{job="flink-jobmanager"}) != 2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Unexpected number of JobManager metrics targets"
+          description: "The local Compose topology expects exactly two JobManager scrape targets. This rule must be adjusted when the deployment topology changes."
+
+      - alert: FlinkTaskManagerTargetCardinalityUnexpected
+        expr: count(up{job="flink-taskmanager"}) != 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Unexpected number of TaskManager metrics targets"
+          description: "The local Compose topology expects exactly one TaskManager scrape target. This rule must be adjusted before scaling TaskManagers."
+
+  - name: flink-runtime-health
+    rules:
+      - alert: FlinkNoRegisteredTaskManagers
+        expr: (max by (cluster_name) (flink_jobmanager_numRegisteredTaskManagers{cluster_name="flink_risk"}) < 1) or absent(flink_jobmanager_numRegisteredTaskManagers{cluster_name="flink_risk"})
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The active JobManager has no registered TaskManager"
+          description: "No TaskManager has been registered for more than one minute. The metric is emitted only by the active JobManager; target-health alerts cover scrape failures."
+
+      - alert: FlinkNoRunningJobs
+        expr: (max by (cluster_name) (flink_jobmanager_numRunningJobs{cluster_name="flink_risk"}) < 1) or absent(flink_jobmanager_numRunningJobs{cluster_name="flink_risk"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No Flink streaming job is running"
+          description: "The active JobManager has reported no RUNNING jobs for two minutes, or no active JobManager exposes the cluster metric. This rule assumes this dedicated cluster should always run at least one job."
+
+      - alert: FlinkCheckpointStale
+        expr: time() - (max by (cluster_name, job_id, job_name) (flink_jobmanager_job_lastCheckpointCompletedTimestamp) / 1000) > 90
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Flink job {{ $labels.job_name }} has no recent checkpoint"
+          description: "No checkpoint has completed for more than 90 seconds. The Flink timestamp metric is emitted in milliseconds and is normalized to seconds by this rule."
+
+      - alert: FlinkCheckpointMetricMissing
+        expr: (max by (cluster_name) (flink_jobmanager_numRunningJobs{cluster_name="flink_risk"}) > 0) and on (cluster_name) absent(flink_jobmanager_job_lastCheckpointCompletedTimestamp{cluster_name="flink_risk"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A running Flink job exposes no completed-checkpoint timestamp"
+          description: "At least one job is RUNNING, but the active JobManager has exposed no last-checkpoint timestamp for two minutes. This cluster-level fallback cannot identify the affected job until its job metric appears."
+
+      - alert: FlinkCheckpointDurationHigh
+        expr: max by (cluster_name, job_id, job_name) (flink_jobmanager_job_lastCheckpointDuration) > 60000
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Flink job {{ $labels.job_name }} checkpoint duration is high"
+          description: "The latest completed checkpoint took more than 60 seconds for two minutes. This threshold assumes the current 30-second checkpoint interval and must be retuned if that interval changes."
+
+      - alert: FlinkCheckpointFailures
+        expr: sum without (host, instance) (increase(flink_jobmanager_job_numberOfFailedCheckpoints[5m])) >= 2
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Flink job {{ $labels.job_name }} has repeated checkpoint failures"
+          description: "At least two checkpoint failures were observed in five minutes. Active JobManager host and scrape-instance labels are removed so an HA leader hostname does not split the alert identity."
+
+      - alert: FlinkJobRestartDetected
+        expr: sum without (host, instance) (increase(flink_jobmanager_job_numRestarts[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Flink job {{ $labels.job_name }} restarted"
+          description: "The job restart counter increased during the last ten minutes. Active JobManager host and scrape-instance labels are removed; a leader change can still start a new time series and should also be monitored through HA logs."
+
+  - name: flink-memory-and-process-health
+    rules:
+      - alert: FlinkJvmHeapUsageHigh
+        expr: ((flink_jobmanager_Status_JVM_Memory_Heap_Used / clamp_min(flink_jobmanager_Status_JVM_Memory_Heap_Max, 1)) > 0.70) or ((flink_taskmanager_Status_JVM_Memory_Heap_Used / clamp_min(flink_taskmanager_Status_JVM_Memory_Heap_Max, 1)) > 0.70)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Flink JVM heap usage is above 70% on {{ $labels.instance }}"
+          description: "Heap usage has remained above 70% for ten minutes. Investigate allocation rate, GC pressure, and workload growth before the process reaches its memory limit."
+
+      - alert: FlinkJvmHeapUsageCritical
+        expr: ((flink_jobmanager_Status_JVM_Memory_Heap_Used / clamp_min(flink_jobmanager_Status_JVM_Memory_Heap_Max, 1)) > 0.85) or ((flink_taskmanager_Status_JVM_Memory_Heap_Used / clamp_min(flink_taskmanager_Status_JVM_Memory_Heap_Max, 1)) > 0.85)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Flink JVM heap usage is above 85% on {{ $labels.instance }}"
+          description: "Heap usage has remained above 85% for five minutes and is approaching the configured process envelope."
+
+      - alert: FlinkRocksDbWriteStalled
+        expr: max by (cluster_name, job_id, job_name, host) ({__name__=~"flink_taskmanager_job_task_operator_.*_rocksdb_(is_write_stopped|mem_table_flush_pending)"}) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RocksDB writes are stalled for Flink job {{ $labels.job_name }}"
+          description: "At least one RocksDB state reports writes stopped or a pending memtable flush for more than one minute."
+
+      - alert: FlinkCheckpointStateLarge
+        expr: max by (cluster_name, job_id, job_name) (flink_jobmanager_job_lastCheckpointFullSize) > 3221225472
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Flink job {{ $labels.job_name }} checkpoint state exceeds 3 GiB"
+          description: "The latest checkpoint full state size has exceeded 3 GiB for five minutes. Review state growth and object-store capacity."
+
+      - alert: FlinkJvmRestartDetected
+        expr: (resets(flink_jobmanager_Status_JVM_CPU_Time[10m]) > 0) or (resets(flink_taskmanager_Status_JVM_CPU_Time[10m]) > 0)
+        labels:
+          severity: critical
+        annotations:
+          summary: "Flink JVM restarted on {{ $labels.instance }}"
+          description: "The monotonic JVM CPU-time metric reset during the last ten minutes, indicating a JobManager or TaskManager process restart even if the target recovered before the down alert fired."

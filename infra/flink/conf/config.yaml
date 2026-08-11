@@ -101,9 +101,14 @@ execution.checkpointing.incremental: true
 execution.checkpointing.unaligned.enabled: true
 execution.checkpointing.aligned-checkpoint-timeout: 30 s
 
-restart-strategy.type: fixed-delay
-restart-strategy.fixed-delay.attempts: 10
-restart-strategy.fixed-delay.delay: 15 s
+restart-strategy.type: exponential-delay
+restart-strategy.exponential-delay.initial-backoff: 5 s
+restart-strategy.exponential-delay.max-backoff: 2 min
+restart-strategy.exponential-delay.backoff-multiplier: 2.0
+restart-strategy.exponential-delay.reset-backoff-threshold: 10 min
+restart-strategy.exponential-delay.jitter-factor: 0.1
+# Keep Flink 2.2's unlimited attempts default so transient outages cannot
+# exhaust a retry budget and make the HA JobGraph globally terminal.
 
 metrics.reporters: prom
 metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory

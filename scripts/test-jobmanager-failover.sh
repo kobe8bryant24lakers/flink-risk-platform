@@ -30,7 +30,7 @@ for service in jobmanager jobmanager-standby; do
   fi
 done
 
-leader_record="$($repo_root/scripts/find-flink-leader.sh)"
+leader_record="$("$repo_root/scripts/find-flink-leader.sh")"
 IFS=$'\t' read -r leader_service leader_url <<<"$leader_record"
 if [[ "$leader_service" == "external" ]]; then
   echo "The HA drill requires the default local JobManager endpoints." >&2
@@ -43,18 +43,28 @@ if [[ "$job_state" != "RUNNING" ]]; then
   exit 1
 fi
 
-checkpoint_before="$($repo_root/scripts/latest-checkpoint.sh "$job_id")" || {
+checkpoint_before="$("$repo_root/scripts/latest-checkpoint.sh" "$job_id")" || {
   echo "No completed checkpoint is available. Wait for one before the HA drill." >&2
   exit 1
 }
+if [[ ! "$checkpoint_before" =~ /chk-([0-9]+)$ ]]; then
+  echo "Unable to parse checkpoint ID from: $checkpoint_before" >&2
+  exit 1
+fi
+checkpoint_before_id="${BASH_REMATCH[1]}"
 
 stopped_service="$leader_service"
 restore_stopped_jobmanager() {
+  local exit_code=$?
+  trap - EXIT
   if [[ -n "$stopped_service" ]]; then
     docker compose -f "$compose_file" start "$stopped_service" >/dev/null || true
   fi
+  exit "$exit_code"
 }
-trap restore_stopped_jobmanager EXIT INT TERM
+trap restore_stopped_jobmanager EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 printf 'Stopping active JobManager %s; checkpoint before drill: %s\n' \
   "$leader_service" "$checkpoint_before"
@@ -63,17 +73,36 @@ docker compose -f "$compose_file" stop "$leader_service"
 deadline=$((SECONDS + failover_timeout_seconds))
 new_leader_service=""
 new_leader_url=""
+restored_checkpoint_id=""
+completed_at_recovery_id=""
 while (( SECONDS < deadline )); do
-  if leader_record="$($repo_root/scripts/find-flink-leader.sh 2>/dev/null)"; then
+  if leader_record="$("$repo_root/scripts/find-flink-leader.sh" 2>/dev/null)"; then
     IFS=$'\t' read -r candidate_service candidate_url <<<"$leader_record"
     if [[ "$candidate_service" != "$leader_service" ]]; then
       candidate_state="$(
         curl --fail --silent --show-error --max-time 3 \
           "$candidate_url/jobs/$job_id" 2>/dev/null | jq -r '.state // empty' || true
       )"
-      if [[ "$candidate_state" == "RUNNING" ]]; then
+      candidate_checkpoint_payload="$(
+        curl --fail --silent --show-error --max-time 3 \
+          "$candidate_url/jobs/$job_id/checkpoints" 2>/dev/null || true
+      )"
+      candidate_restored_checkpoint_id="$(
+        jq -r '.latest.restored.id // empty' \
+          <<<"$candidate_checkpoint_payload" 2>/dev/null || true
+      )"
+      candidate_completed_checkpoint_id="$(
+        jq -r '.latest.completed.id // empty' \
+          <<<"$candidate_checkpoint_payload" 2>/dev/null || true
+      )"
+      if [[ "$candidate_state" == "RUNNING" \
+          && "$candidate_restored_checkpoint_id" =~ ^[0-9]+$ \
+          && "$candidate_completed_checkpoint_id" =~ ^[0-9]+$ ]] \
+          && (( candidate_restored_checkpoint_id >= checkpoint_before_id )); then
         new_leader_service="$candidate_service"
         new_leader_url="$candidate_url"
+        restored_checkpoint_id="$candidate_restored_checkpoint_id"
+        completed_at_recovery_id="$candidate_completed_checkpoint_id"
         break
       fi
     fi
@@ -82,7 +111,7 @@ while (( SECONDS < deadline )); do
 done
 
 if [[ -z "$new_leader_service" ]]; then
-  echo "Standby JobManager did not restore job $job_id within ${failover_timeout_seconds}s." >&2
+  echo "Standby JobManager did not restore job $job_id from checkpoint $checkpoint_before_id or newer within ${failover_timeout_seconds}s." >&2
   exit 1
 fi
 
@@ -93,9 +122,12 @@ while (( SECONDS < checkpoint_deadline )); do
     FLINK_REST_URL="$new_leader_url" \
       "$repo_root/scripts/latest-checkpoint.sh" "$job_id" 2>/dev/null || true
   )"
-  if [[ -n "$candidate_checkpoint" && "$candidate_checkpoint" != "$checkpoint_before" ]]; then
-    checkpoint_after="$candidate_checkpoint"
-    break
+  if [[ "$candidate_checkpoint" =~ /chk-([0-9]+)$ ]]; then
+    candidate_checkpoint_id="${BASH_REMATCH[1]}"
+    if (( candidate_checkpoint_id > completed_at_recovery_id )); then
+      checkpoint_after="$candidate_checkpoint"
+      break
+    fi
   fi
   sleep 5
 done
@@ -105,8 +137,8 @@ if [[ -z "$checkpoint_after" ]]; then
   exit 1
 fi
 
-printf 'Failover succeeded: %s is leader, job %s is RUNNING, checkpoint: %s\n' \
-  "$new_leader_service" "$job_id" "$checkpoint_after"
+printf 'Failover succeeded: %s is leader, job %s restored checkpoint %s and completed checkpoint %s\n' \
+  "$new_leader_service" "$job_id" "$restored_checkpoint_id" "$checkpoint_after"
 
 docker compose -f "$compose_file" up -d --wait --wait-timeout 90 \
   "$stopped_service" >/dev/null

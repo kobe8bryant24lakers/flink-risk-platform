@@ -12,9 +12,14 @@ Start the services, create all Kafka topics, submit the job, and replay events:
 ```bash
 make local-up
 make topics
-make submit
+ALLOW_FRESH_START=true make submit
 make replay
 ```
+
+The explicit `ALLOW_FRESH_START=true` acknowledgement is required only for an
+intentional first start with empty Flink state. A normal submission without a
+restore path fails closed, and the submission script refuses to create a second
+non-terminal `payment-risk-job`.
 
 Run `make ha-status` to print the elected JobManager and active Flink UI URL.
 The candidates are `http://localhost:18081` and `http://localhost:18082`.
@@ -77,11 +82,43 @@ Restore from a checkpoint or savepoint:
 RESTORE_PATH=s3://flink-risk/savepoints/<savepoint> make submit
 ```
 
-Print the latest completed external checkpoint before maintenance:
+Print and persist the latest completed external checkpoint before maintenance:
 
 ```bash
 JOB_ID=<job-id> make recovery-point
 ```
+
+The recovery record defaults to
+`tmp/flink-recovery/payment-risk-job.json` and includes the job ID, checkpoint
+ID and external path. Override its location with `RECOVERY_POINT_FILE` when an
+operator-managed path is preferred. This is a pointer to a rolling checkpoint,
+not an independent backup; use `make savepoint` for a durable planned-operation
+anchor.
+
+If HA metadata no longer contains the JobGraph, resubmit statefully:
+
+```bash
+make recover
+```
+
+By default, recovery queries the last seven days of Prometheus history for the
+latest completed checkpoint ID and constructs its path from
+`execution.checkpointing.dir`. It requires that candidate's `_metadata` to
+exist in MinIO before use, then validates and tries the local record as a
+fallback. Configure `PROMETHEUS_URL`, `RECOVERY_LOOKBACK_SECONDS`, or
+`RECOVERY_METRICS_CLUSTER_NAME` when needed. An explicit path takes precedence
+over both automatic sources:
+
+```bash
+RESTORE_PATH=s3://flink-risk/checkpoints/<job-id>/chk-<n> make recover
+```
+
+Recovery refuses to submit while a non-terminal job with the same name exists;
+a host-level atomic lock also serializes local scripted submissions. Submission
+rejects `FLINK_REST_URL` so the duplicate check and actual `flink run` cannot
+target different clusters. Do not use `ALLOW_FRESH_START=true` as a recovery
+shortcut: a checkpoint stores state, but cannot recreate a removed JobGraph
+without submitting the job JAR.
 
 Inspect HA members and the current leader:
 
@@ -97,8 +134,23 @@ CONFIRM_HA_DRILL=true JOB_ID=<job-id> make ha-drill
 
 The drill refuses to stop a JobManager unless both JobManagers are running, the
 job is `RUNNING`, and a completed checkpoint exists. Success requires the job
-to return to `RUNNING` and complete a new checkpoint on the elected standby. It
+to return to `RUNNING`, report a restored checkpoint no older than the
+pre-drill checkpoint, and complete a new checkpoint on the elected standby. It
 starts the stopped JobManager again on both success and failure paths.
+
+Run the controlled TaskManager process-exit drill separately:
+
+```bash
+CONFIRM_TM_DRILL=true JOB_ID=<job-id> make tm-drill
+```
+
+This drill requires a RUNNING job and a completed external checkpoint. It
+terminates PID 1 inside the TaskManager container, checks that Docker's restart
+policy brings the process back, verifies that the same job restores from a
+checkpoint no older than the pre-drill checkpoint, and waits for a new
+checkpoint. SIGTERM permits JVM shutdown hooks and is not equivalent to a real
+OOM/exit-137; run that stronger test only in an isolated environment. The drill
+also attempts to leave the TaskManager healthy on every exit path.
 
 Without restored Flink state, the source starts from committed offsets and falls
 back to earliest only when the consumer group has no committed offset. Changing
